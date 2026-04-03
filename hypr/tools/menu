@@ -1,0 +1,171 @@
+#!/usr/bin/env bash
+
+WALL_DIR="$HOME/Pictures/Wallpapers"
+
+check_deps() {
+    for cmd in "$@"; do
+        command -v "$cmd" >/dev/null 2>&1 || {
+            if command -v notify-send >/dev/null 2>&1; then
+                notify-send -u critical "Missing Dependency" "The command '$cmd' is not installed."
+            fi
+            echo "Missing Dependency: $cmd" >&2
+            exit 1
+        }
+    done
+}
+
+get_rofi_override() {
+    check_deps hyprctl jq
+    
+    # Calculate Rofi positioning based on focused monitor and cursor
+    readarray -t monData < <(
+        hyprctl -j monitors 2>/dev/null | jq -r '
+            .[] | select(.focused==true) | [
+                .width,
+                .height,
+                (.scale|tostring|gsub("\\."; "")),
+                .x,
+                .y,
+                .reserved[]
+            ] | @tsv
+        ' 2>/dev/null
+    )
+    
+    # If hyprctl or jq failed, fallback to empty string
+    if [[ ${#monData[@]} -eq 0 || -z "${monData[0]}" ]]; then
+        echo ""
+        return
+    fi
+    
+    read -r mon_w mon_h mon_s mon_x mon_y mon_r0 mon_r1 mon_r2 mon_r3 <<< "${monData[0]}"
+    readarray -t curPos < <(hyprctl cursorpos -j 2>/dev/null | jq -r '.x,.y' 2>/dev/null)
+    
+    # Prevent division by zero and handle missing data
+    mon_s=${mon_s:-100}
+    (( mon_s == 0 )) && mon_s=100
+    
+    mon_w=$(( mon_w * 100 / mon_s ))
+    mon_h=$(( mon_h * 100 / mon_s ))
+    cur_x=$(( ${curPos[0]:-0} - ${mon_x:-0} ))
+    cur_y=$(( ${curPos[1]:-0} - ${mon_y:-0} ))
+
+    if (( cur_x >= mon_w / 2 )); then
+        x_pos="east"
+        x_off="-$(( mon_w - cur_x - ${mon_r2:-0} ))"
+    else
+        x_pos="west"
+        x_off="$(( cur_x - ${mon_r0:-0} ))"
+    fi
+
+    if (( cur_y >= mon_h / 2 )); then
+        y_pos="south"
+        y_off="-$(( mon_h - cur_y - ${mon_r3:-0} ))"
+    else
+        y_pos="north"
+        y_off="$(( cur_y - ${mon_r1:-0} ))"
+    fi
+
+    echo "window{location:${x_pos} ${y_pos};anchor:${x_pos} ${y_pos};x-offset:${x_off}px;y-offset:${y_off}px;}"
+}
+
+# --- Main Logic ---
+
+if pgrep -x rofi > /dev/null; then
+    killall rofi
+    exit 0
+fi
+
+case "$1" in
+    drun)
+        check_deps rofi
+        rofi -no-config -no-lazy-grab -show drun -theme "$HOME/.config/rofi/drun.rasi"
+        ;;
+    clipboard)
+        check_deps rofi cliphist wl-copy gawk
+        r_override=$(get_rofi_override)
+        
+        tmp_dir="/tmp/cliphist"
+        mkdir -p "$tmp_dir"
+
+        read -r -d '' prog <<'EOF'
+# Skip HTML meta entries
+/^[0-9]+\s<meta http-equiv=/ { next }
+
+# Handle binary/image entries
+match($0, /^([0-9]+)\s(\[\[\s)?binary.*(jpg|jpeg|png|bmp)/, grp) {
+    id = grp[1]
+    ext = grp[3]
+    img_file = tmp_dir "/" id "." ext
+    if ((getline < img_file) >= 0) {
+        close(img_file)
+    } else {
+        system("echo " id " | cliphist decode > " img_file)
+    }
+    # Remove the numeric ID from display but keep the icon path
+    sub(/^[0-9]+\s*/, "")
+    print $0 "\0icon\x1f" img_file
+    next
+}
+
+# For non-image entries, just remove numeric IDs
+{
+    sub(/^[0-9]+\s*/, "")
+    print
+}
+EOF
+
+        selection=$(cliphist list | gawk -v tmp_dir="$tmp_dir" "$prog" | rofi -no-config -no-lazy-grab -dmenu -i -p "" -show-icons -theme "$HOME/.config/rofi/clipboard.rasi" -theme-str "$r_override")
+        [[ -z "$selection" ]] && exit 0
+
+        # Find the matching ID by comparing selection text with cliphist entries (stripping numeric IDs)
+        clip_line=$(cliphist list | gawk -v sel="$selection" '
+            $0 ~ /^[0-9]+/ {
+                line = $0
+                match(line, /^([0-9]+)\s+(.*)$/, m)
+                if (m[2] == sel) { print line; exit }
+            }
+        ')
+
+        if [[ -n "$clip_line" ]]; then
+            echo -n "$clip_line" | cliphist decode | wl-copy
+        fi
+        ;;
+    wallpaper)
+        check_deps rofi swww
+        
+        if [[ ! -d "$WALL_DIR" ]]; then
+            if command -v notify-send >/dev/null 2>&1; then
+                notify-send "Rofi Wallpaper" "Directory $WALL_DIR does not exist."
+            fi
+            echo "Directory $WALL_DIR does not exist." >&2
+            exit 1
+        fi
+
+        pgrep -x swww-daemon >/dev/null || { swww-daemon & sleep 0.5; }
+
+        mapfile -t files < <(find "$WALL_DIR" -type f \( -iname "*.gif" -o -iname "*.jpg" -o -iname "*.jpeg" -o -iname "*.png" -o -iname "*.webp" \) | sort)
+        if (( ${#files[@]} == 0 )); then
+            if command -v notify-send >/dev/null 2>&1; then
+                notify-send "Rofi Wallpaper" "No images found in $WALL_DIR"
+            fi
+            echo "No images found in $WALL_DIR" >&2
+            exit 1
+        fi
+
+        menu=$(for f in "${files[@]}"; do
+            printf "%s\x00icon\x1f%s\n" "${f##*/}" "$f"
+        done | rofi -no-config -no-lazy-grab -dmenu -i -p "Wallpaper" -theme "$HOME/.config/rofi/wallpaper.rasi")
+        [[ -z "$menu" ]] && exit 0
+
+        for f in "${files[@]}"; do
+            [[ "${f##*/}" == "$menu" ]] && { selection="$f"; break; }
+        done
+        [[ -z "$selection" ]] && exit 0
+
+        swww img "$selection" --transition-type wipe --transition-duration 2
+        ;;
+    *)
+        echo "Usage: $(basename "$0") [drun|clipboard|wallpaper]"
+        exit 1
+        ;;
+esac
